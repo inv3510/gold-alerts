@@ -1,0 +1,40 @@
+name: memecoin-paper
+
+on:
+  schedule:
+    - cron: "10 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: memecoin-paper
+  cancel-in-progress: false
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install packages
+        run: pip install -r requirements.txt
+
+      - name: Run scanner and paper tracker
+        run: python memecoin_paper.py
+        env:
+          DISCORD_WEBHOOK: ${{ secrets.DISCORD_WEBHOOK }}
+          TEST: ${{ github.event_name == 'workflow_dispatch' && '1' || '' }}
+
+      - name: Save state
+        run: |
+          git config user.name "memecoin-bot"
+          git config user.email "memecoin-bot@users.noreply.github.com"
+          git add memecoin_state.json || true
+          git diff --cached --quiet || (git commit -m "update memecoin state" && git pull --rebase && git push)
