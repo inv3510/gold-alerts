@@ -38,6 +38,7 @@ DEAD_LIQ = 300
 CHECKPOINTS = [("1h", 3600), ("6h", 21600), ("24h", 86400), ("7d", 604800)]
 REPORT_HOUR_UTC = 7
 POSITION_USD = 20
+HOT_PC24 = 300                   # "already ran up" = up 300%+ in the 24h before the pick
 
 
 def now():
@@ -105,6 +106,7 @@ def parse_pool(p):
         tx = (a.get("transactions") or {}).get("h1") or {}
         vol = (a.get("volume_usd") or {}).get("h1")
         pc = (a.get("price_change_percentage") or {}).get("h1")
+        pc24 = (a.get("price_change_percentage") or {}).get("h24")
         return {
             "mint": mint, "pool": a["address"],
             "symbol": (a.get("name") or "?").split(" / ")[0][:20],
@@ -115,6 +117,7 @@ def parse_pool(p):
             "vol1h": num(vol, 0.0),
             "buys": int(num(tx.get("buys"), 0)), "sells": int(num(tx.get("sells"), 0)),
             "buyers": int(num(tx.get("buyers"), 0)), "pc1h": num(pc),
+            "pc24": num(pc24),
         }
     except Exception:
         return None
@@ -266,11 +269,13 @@ def update_records(state):
             r["done"] = True
 
 
-def group_returns(records, grp, cp, slip):
+def group_returns(records, grp, cp, slip, pred=None):
     span = dict(CHECKPOINTS)[cp]
     out = []
     for r in records:
         if r["grp"] != grp:
+            continue
+        if pred is not None and not pred(r):
             continue
         c = r["cps"].get(cp)
         if not c:
@@ -278,7 +283,7 @@ def group_returns(records, grp, cp, slip):
         if now() - r["t0"] < span:
             continue                              # not old enough yet (avoids early-death bias)
         if c["age"] > span * 1.6 and not c.get("dead"):
-            continue                              # recorded too late to count
+            continue                          # recorded too late to count
         out.append(net_return(r["p0"], c["price"], slip))
     return np.array(out)
 
@@ -303,6 +308,15 @@ def build_report(state):
         lines.append(fmt("Random control ", group_returns(recs, "control", cp, SLIP_MAIN)))
         lines.append(fmt("Picks, 15% slip", group_returns(recs, "pick", cp, SLIP_STRESS)))
         lines.append("")
+    lines.append(f"Picks split by how much they had risen in the 24h before the pick (hot = up {HOT_PC24}%+):")
+    for cp in ("24h", "7d"):
+        hot = group_returns(recs, "pick", cp, SLIP_MAIN,
+                            lambda x: x.get("pc24") is not None and x["pc24"] >= HOT_PC24)
+        calm = group_returns(recs, "pick", cp, SLIP_MAIN,
+                             lambda x: x.get("pc24") is not None and x["pc24"] < HOT_PC24)
+        lines.append(fmt(f"Hot picks, {cp}", hot))
+        lines.append(fmt(f"Calmer picks, {cp}", calm))
+    lines.append("")
     r = group_returns(recs, "pick", "24h", SLIP_MAIN)
     if len(r) < 40:
         lines.append(f"Too early to judge: only {len(r)} finished picks. Wait for 40 or more.")
@@ -332,6 +346,10 @@ def money(x):
 
 
 def pick_alert(p, info, age_min):
+    pc24 = p.get("pc24")
+    pc1h = p.get("pc1h")
+    moves = (f"Price change: 1h {pc1h:+.0f}% | 24h {pc24:+.0f}%"
+             if pc1h is not None and pc24 is not None else "Price change: n/a")
     return "\n".join([
         "🔎 PASSED BASIC CHECKS (not a recommendation)",
         f"{p['symbol']} | age {age_min / 60:.1f}h",
@@ -340,6 +358,7 @@ def pick_alert(p, info, age_min):
         f"Holders {info['holders']:.0f} | top 10 own {info['top10']:.0f}% | "
         f"mint {info['mint']} | freeze {info['freeze']}",
         f"Buys/sells 1h: {p['buys']}/{p['sells']}",
+        moves,
         f"Chart: https://dexscreener.com/solana/{p['pool']}",
         f"Paper trade of ${POSITION_USD} opened. Do not buy because of this message.",
     ])
@@ -347,7 +366,7 @@ def pick_alert(p, info, age_min):
 
 def new_record(p, grp):
     return {"mint": p["mint"], "pool": p["pool"], "symbol": p["symbol"], "t0": now(),
-            "p0": p["price"], "liq0": p["liq"], "grp": grp, "cps": {}, "done": False}
+            "p0": p["price"], "liq0": p["liq"], "pc24": p.get("pc24"), "grp": grp, "cps": {}, "done": False}
 
 
 def main():
